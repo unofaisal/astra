@@ -339,3 +339,13 @@ cases in `tests/test_api_mcp.py`, run against a real OAuth-protected MCP server
   and reported separately. `tests/test_usage.py` covers windowing, zero-filled
   days, timezone day boundaries and clamping.
 - `GET /health` now reports the backend `version`.
+
+# Browser, coding, voice and settings
+
+- **Live browser view:** frames are never dropped, mouse and keyboard go straight to the page, and a noVNC desktop can be shown while you are in control.
+- **Coding tools:** `read_file`, `write_file`, `edit_file`, `list_files`, `search_code`, `todo_write`, background jobs, and bundled skills. Commands run in a workspace folder.
+- **Voice calls:** a LiveKit agent (`voice_agent/`) using OpenRouter, started and monitored by the API. Hearing can use a transcription model, a multimodal model, or Whisper on the local machine.
+- **Settings:** `GET/PUT /settings` describe every setting as sections and fields, and the frontend draws the page from them. Secrets are stored in `astra_settings.json` (git-ignored) and never returned.
+- **Context:** token budget with summarisation, and one retry after a request is rejected as too long.
+- **Fix:** `openai` 3.x rejected the timeout type Astra passed, so model clients could not be created.
+- **Security:** only pages on localhost may call the API unless `ASTRA_CORS_ORIGINS` is set. With defaults the agent can run any command as your user. Use isolation or a VM for untrusted use.

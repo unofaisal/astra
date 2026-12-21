@@ -58,3 +58,9 @@ coverage/
 # Operating systems
 .DS_Store
 Thumbs.db
+
+# Local settings (contain API secrets), logs and agent workspace
+astra_settings.json
+voice_agent.log
+workspace/
+astra_browser/
