@@ -1,0 +1,4 @@
+livekit-agents[openai,silero,turn-detector]==1.9.4
+httpx
+livekit-api
+faster-whisper

@@ -78,15 +78,18 @@ async def exec_command(args: dict, ctx: ToolContext) -> dict:
     if not argv:
         raise ToolError("Empty command.", error_type=INVALID_ARGS)
     program = os.path.basename(argv[0])
-    if argv[0] != program and program not in cfg.allowed_commands:
+    if "*" not in cfg.allowed_commands and argv[0] != program and program not in cfg.allowed_commands:
         raise ToolError("Give the program name only (no path).", error_type=INVALID_ARGS)
-    if program not in cfg.allowed_commands:
+    any_command = "*" in cfg.allowed_commands
+    if not any_command and program not in cfg.allowed_commands:
         raise ToolError(
             f"'{program}' is not an allowed command.",
             error_type=DENIED,
             hint="Allowed: " + ", ".join(sorted(cfg.allowed_commands)),
         )
     argv[0] = program
+    if any_command:  # a real shell, so pipes, redirects and && work
+        argv = ["bash", "-c", args["command"]] if os.name != "nt" else ["cmd", "/c", args["command"]]
 
     cwd = workspace
     if args.get("cwd"):
@@ -109,7 +112,7 @@ async def exec_command(args: dict, ctx: ToolContext) -> dict:
         label="exec_command",
         sandbox_policy=SandboxPolicy(network=cfg.network, writable=[os.path.realpath(workspace)]),
     )
-    runner = runtime.runner_for("required" if cfg.require_sandbox else "auto")
+    runner = runtime.runner_for("required" if cfg.require_sandbox else "none")
     if runner is None:
         raise ToolError("exec_command requires a sandbox but none is available.", error_type=DENIED)
 

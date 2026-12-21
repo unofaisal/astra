@@ -77,6 +77,9 @@ class McpServerConfig:
     # streamable-HTTP transport
     url: Optional[str] = None
     headers: Optional[Dict[str, str]] = None
+    # An httpx-style Auth object for the HTTP transport (e.g. the MCP SDK's
+    # OAuthClientProvider for servers that need an interactive sign-in).
+    auth: Any = None
     # behaviour
     prefix: Optional[str] = None
     toolset: Optional[str] = None
@@ -109,6 +112,15 @@ def schema_digest(name: str, description: str, schema: Any) -> str:
 
     blob = json.dumps({"n": name, "d": description or "", "s": schema}, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
+
+
+class OAuthRequired(Exception):
+    """The server needs the user to sign in and nobody can do that right now
+    (startup reconnect, or a token refresh that failed)."""
+
+
+class SignInDenied(OAuthRequired):
+    """The user refused, or the sign-in expired before it was completed."""
 
 
 class _Connection:
@@ -177,12 +189,14 @@ class _Connection:
             try:  # SDK 2.x
                 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-                client = create_mcp_http_client(headers=cfg.headers) if cfg.headers else None
-                return streamable_http_client(cfg.url, http_client=client) if client else streamable_http_client(cfg.url)
+                if cfg.headers or cfg.auth is not None:
+                    client = create_mcp_http_client(headers=cfg.headers, auth=cfg.auth)
+                    return streamable_http_client(cfg.url, http_client=client)
+                return streamable_http_client(cfg.url)
             except ImportError:  # SDK 1.x
                 from mcp.client.streamable_http import streamablehttp_client  # type: ignore
 
-                return streamablehttp_client(cfg.url, headers=cfg.headers)
+                return streamablehttp_client(cfg.url, headers=cfg.headers, auth=cfg.auth)
         raise ValueError(f"MCP server '{cfg.name}' needs either 'command' (stdio) or 'url' (HTTP)")
 
     async def close(self) -> None:
@@ -306,6 +320,7 @@ class McpSource:
         self.errors: Dict[str, str] = {}
         self._refresh_tasks: Dict[str, asyncio.Task] = {}
         self._reconnecting: set = set()
+        self._names: Dict[str, set] = {}  # server -> every namespaced tool name seen (incl. quarantined)
 
     # ── lifecycle ───────────────────────────────────────────────
     async def start(self, registry: Any) -> List[str]:
@@ -350,6 +365,12 @@ class McpSource:
         prefix = cfg.prefix or cfg.name
         seen: set = set()
         registered: List[str] = []
+        # Everything the server offers, before allow/deny filtering — lets a
+        # UI show denied tools so they can be switched back on.
+        conn.remote_snapshot = [  # type: ignore[attr-defined]
+            {"name": _g(rt, "name"), "description": _g(rt, "description", default="") or ""} for rt in remote
+        ]
+        known: set = set()
         for rt in remote:
             rname = _g(rt, "name")
             if cfg.allow is not None and rname not in cfg.allow:
@@ -359,6 +380,7 @@ class McpSource:
             desc = _g(rt, "description", default="") or ""
             schema = _g(rt, "input_schema", "inputSchema", default={}) or {"type": "object", "properties": {}}
             full = namespaced(prefix, rname)
+            known.add(full)
             seen.add(full)
             digest = schema_digest(rname, desc, schema)
 
@@ -404,6 +426,7 @@ class McpSource:
         for name in [n for n, t in list(self.registry.tools.items()) if t.source == "mcp" and t.meta.get("server") == cfg.name and n not in seen]:
             self.registry.unregister(name)
         conn.ttl_ms = ttl  # type: ignore[attr-defined]
+        self._names[cfg.name] = known
         return registered
 
     def _quarantine(self, full: str, reason: str) -> None:
@@ -445,9 +468,383 @@ class McpSource:
         finally:
             self._reconnecting.discard(name)
 
+    # ── runtime management (REST layer / McpManager) ────────────
+    async def add_server(self, cfg: McpServerConfig) -> List[str]:
+        """Connect one more server while running. Raises if it cannot
+        connect (and leaves nothing behind) — unlike ``start()``, which
+        skips failing servers, a caller that adds a server wants to know."""
+        if self.registry is None:
+            raise RuntimeError("McpSource.start(registry) must run before add_server()")
+        if cfg.name in self.configs:
+            raise ValueError(f"MCP server '{cfg.name}' already exists")
+        self.configs[cfg.name] = cfg
+        self.errors.pop(cfg.name, None)
+        try:
+            return await self._start_one(cfg)
+        except BaseException:
+            await self._forget(cfg.name)
+            raise
+
+    async def remove_server(self, name: str) -> None:
+        """Disconnect a server and unregister every tool it contributed."""
+        await self._forget(name)
+
+    async def _forget(self, name: str) -> None:
+        task = self._refresh_tasks.pop(name, None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001 - cancelled / already failed
+                pass
+        conn = self.conns.pop(name, None)
+        if conn is not None:
+            await conn.close()
+        self.configs.pop(name, None)
+        self.errors.pop(name, None)
+        if self.registry is not None:
+            for tname in [n for n, t in list(self.registry.tools.items()) if t.source == "mcp" and t.meta.get("server") == name]:
+                self.registry.unregister(tname)
+        for full in self._names.pop(name, set()):
+            self.baseline.pop(full, None)
+            self.quarantined.pop(full, None)
+
+    async def reconnect(self, name: str) -> List[str]:
+        """Re-establish the connection (or make the first one, if startup
+        failed) and re-sync its tools."""
+        cfg = self.configs[name]
+        conn = self.conns.get(name)
+        if conn is None:
+            self.errors.pop(name, None)
+            return await self._start_one(cfg)
+        await conn.close()
+        await conn.connect()
+        return await self._sync_tools(cfg, conn)
+
+    async def set_deny(self, name: str, deny: List[str]) -> List[str]:
+        """Change which of the server's tools are hidden from the model."""
+        cfg = self.configs[name]
+        cfg.deny = list(deny)
+        conn = self.conns.get(name)
+        if conn is not None and conn.connected:
+            return await self._sync_tools(cfg, conn)
+        return []
+
+    async def trust(self, name: str) -> List[str]:
+        """Accept tools that were quarantined for changing their
+        description/schema: forget their old fingerprint and re-sync."""
+        for full in list(self._names.get(name, ())):
+            if full in self.quarantined:
+                self.baseline.pop(full, None)
+                self.quarantined.pop(full, None)
+        conn = self.conns.get(name)
+        if conn is not None and conn.connected:
+            return await self._sync_tools(self.configs[name], conn)
+        return []
+
+    def server_state(self, name: str) -> Dict[str, Any]:
+        cfg = self.configs.get(name)
+        conn = self.conns.get(name)
+        denied = set(cfg.deny) if cfg else set()
+        snap = list(getattr(conn, "remote_snapshot", None) or [])
+        prefix = (cfg.prefix or name) if cfg else name
+        tools = [
+            {
+                "name": namespaced(prefix, t["name"]),
+                "remote_name": t["name"],
+                "description": t["description"],
+                "enabled": t["name"] not in denied and (cfg is None or cfg.allow is None or t["name"] in cfg.allow),
+            }
+            for t in snap
+        ]
+        names = self._names.get(name, set())
+        connected = bool(conn is not None and conn.connected)
+        return {
+            "connected": connected,
+            "error": None if connected else ((conn.last_error if conn else None) or self.errors.get(name)),
+            "tools": tools,
+            "quarantined": {k: v for k, v in self.quarantined.items() if k in names},
+        }
+
     def status(self) -> Dict[str, Any]:
         return {
             "servers": {n: {"connected": c.connected, "last_error": c.last_error} for n, c in self.conns.items()},
             "errors": dict(self.errors),
             "quarantined": dict(self.quarantined),
         }
+
+
+async def probe_server(cfg: McpServerConfig) -> List[Dict[str, str]]:
+    """Connect once, list the tools, disconnect. Registers nothing — this is
+    the "test connection" check before a server is added."""
+    conn = _Connection(cfg)
+    await conn.connect()
+    try:
+        remote, _ttl = await conn.list_tools()
+        return [
+            {"name": _g(t, "name"), "description": _g(t, "description", default="") or ""} for t in remote
+        ]
+    finally:
+        await conn.close()
+
+
+def _leaves(exc: BaseException):
+    """Flatten (nested) ExceptionGroups: the MCP SDK runs transports inside
+    anyio task groups, so the real error is usually wrapped."""
+    inner = getattr(exc, "exceptions", None)
+    if inner:
+        for e in inner:
+            yield from _leaves(e)
+    else:
+        yield exc
+
+
+def _where(exc: BaseException) -> str:
+    """"host:port (Cause)" for a network error, so a message can say which
+    server could not be reached. Host and port only — never the path or
+    query (authorization URLs carry one-time values)."""
+    host = ""
+    try:
+        u = exc.request.url  # type: ignore[attr-defined]
+        host = u.host + (f":{u.port}" if getattr(u, "port", None) else "")
+    except Exception:  # noqa: BLE001 - not every error has a request
+        pass
+    cause = exc.__cause__ or exc.__context__ or exc
+    detail = f"{type(cause).__name__}: {cause}".strip(": ")[:140]
+    return f"{host} ({detail})" if host else f"({detail})"
+
+
+def explain_connect_error(exc: BaseException) -> str:
+    """A reason fit for a UI — no headers, no URLs with credentials."""
+    leaves = list(_leaves(exc))
+    for e in leaves:
+        if isinstance(e, SignInDenied):
+            return str(e) or "Sign-in was cancelled."
+        if isinstance(e, OAuthRequired):
+            return "Sign-in is required again. Use “Sign in again”."
+    for e in leaves:
+        if type(e).__name__ in ("OAuthFlowError", "OAuthRegistrationError", "OAuthTokenError"):
+            return f"Sign-in failed: {str(e)[:200] or type(e).__name__}"
+    for e in leaves:
+        if isinstance(e, ImportError) or "requires the 'mcp' package" in str(e):
+            return "MCP support isn't installed on the server (pip install astra[mcp])."
+    for e in leaves:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status is None:
+            status = getattr(e, "status_code", None)
+        if isinstance(status, int):
+            if status in (401, 403):
+                return f"The server rejected the credentials (HTTP {status}). Check the token or headers."
+            if status == 404:
+                return "Nothing answers at that URL (HTTP 404). MCP endpoints often end in /mcp."
+            if status in (405, 406, 415):
+                return f"That URL answered but doesn't speak MCP over HTTP (HTTP {status})."
+            return f"The server answered HTTP {status}."
+    for e in leaves:
+        kind = type(e).__name__
+        if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or "Timeout" in kind:
+            return "Timed out connecting to the server."
+        if "Connect" in kind or isinstance(e, (ConnectionError, OSError)):
+            return f"Couldn't reach {_where(e)}. Check the address and that it is running."
+    first = leaves[0] if leaves else exc
+    return f"Couldn't connect ({type(first).__name__})."
+
+
+async def diagnose_http(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 8.0) -> Optional[str]:
+    """Why did connecting to ``url`` fail? Only called AFTER a failed
+    connect (so the happy path costs nothing extra). The MCP SDK collapses
+    HTTP errors into a generic error that has lost the status code, so this
+    repeats the opening request once, directly, to tell "wrong token" from
+    "wrong path" from "not an MCP server". Returns None when it learns
+    nothing more."""
+    import httpx
+
+    hdrs = {**(headers or {}), "Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "astra-diagnose", "version": "0"}},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            resp = await client.post(url, headers=hdrs, json=body)
+    except httpx.TimeoutException:
+        return "Timed out connecting to the server."
+    except httpx.HTTPError:
+        return "Couldn't reach the server. Check the address and that it is running."
+    code = resp.status_code
+    if code in (401, 403):
+        return f"The server rejected the credentials (HTTP {code}). Check the token or headers."
+    if code == 404:
+        return "Nothing answers at that URL (HTTP 404). MCP endpoints often end in /mcp."
+    if 300 <= code < 400:
+        return f"That URL redirects (HTTP {code}). Use the final URL, often with or without a trailing slash."
+    if code in (405, 406, 415):
+        return f"That URL answered but doesn't speak MCP over HTTP (HTTP {code})."
+    if code >= 400:
+        return f"The server answered HTTP {code}."
+    return None
+
+
+async def server_wants_oauth(url: str, timeout: float = 8.0) -> bool:
+    """Does this server ask clients to sign in with OAuth? True when its 401
+    points at protected-resource metadata, or the standard well-known
+    metadata documents exist. Only used to give a better error message."""
+    import httpx
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    path = parts.path.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            r = await client.post(
+                url,
+                headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "astra-diagnose", "version": "0"}}},
+            )
+            if r.status_code == 401 and "resource_metadata" in r.headers.get("www-authenticate", "").lower():
+                return True
+            for candidate in (
+                f"{origin}/.well-known/oauth-protected-resource{path}",
+                f"{origin}/.well-known/oauth-protected-resource",
+                f"{origin}/.well-known/oauth-authorization-server",
+            ):
+                g = await client.get(candidate)
+                if g.status_code == 200:
+                    return True
+    except Exception:  # noqa: BLE001 - this is only a hint
+        return False
+    return False
+
+
+def _net_problem(exc: BaseException) -> str:
+    return _where(exc)
+
+
+async def inspect_oauth(url: str, timeout: float = 8.0) -> Dict[str, Any]:
+    """Walk the OAuth sign-in setup of an MCP server the way the MCP SDK
+    does, and report each step: does the server say where to log in, can
+    THIS machine fetch the login server's metadata and reach its
+    authorization / token / registration endpoints, does it support PKCE.
+    Returns {"needs_login": bool, "steps": [{name, ok, detail}], "failed": step|None}.
+    Servers like ChatGPT/Claude talk to are reached from the cloud; this
+    checks that the backend can reach the same things from where it runs."""
+    import httpx
+    from urllib.parse import urlsplit
+
+    steps: List[Dict[str, Any]] = []
+
+    def step(name: str, ok: bool, detail: str) -> bool:
+        steps.append({"name": name, "ok": ok, "detail": detail})
+        return ok
+
+    def done(needs_login: bool = True) -> Dict[str, Any]:
+        failed = next((x for x in steps if not x["ok"]), None)
+        return {"needs_login": needs_login, "steps": steps, "failed": failed}
+
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    path = parts.path.rstrip("/")
+    init = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "astra-diagnose", "version": "0"}},
+    }
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+
+        async def get_json(u: str):
+            try:
+                r = await client.get(u, headers={"Accept": "application/json"})
+            except httpx.HTTPError as exc:
+                return None, f"couldn't reach {_net_problem(exc)}"
+            if r.status_code != 200:
+                return None, f"HTTP {r.status_code} from {urlsplit(u).netloc}"
+            try:
+                body = r.json()
+            except ValueError:
+                return None, f"{urlsplit(u).netloc} didn't return JSON"
+            return (body, "") if isinstance(body, dict) else (None, "unexpected format")
+
+        # 1. what does the server itself say?
+        try:
+            r = await client.post(
+                url,
+                headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+                json=init,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError as exc:
+            step("Reach the MCP server", False, f"couldn't reach {_net_problem(exc)}")
+            return done()
+        if r.status_code != 401:
+            step("Reach the MCP server", True, f"answered HTTP {r.status_code}" + ("" if r.status_code < 400 else " (no login requested)"))
+            return done(needs_login=False)
+        step("Reach the MCP server", True, "asks for a login (HTTP 401)")
+
+        # 2. where is the login described? (RFC 9728, then the MCP-spec fallback)
+        www = r.headers.get("www-authenticate", "")
+        prm_urls: List[str] = []
+        if "resource_metadata=" in www:
+            frag = www.split("resource_metadata=", 1)[1].lstrip('"').split('"', 1)[0].split(",", 1)[0].strip()
+            if frag.startswith("http"):
+                prm_urls.append(frag)
+        prm_urls += [f"{origin}/.well-known/oauth-protected-resource{path}", f"{origin}/.well-known/oauth-protected-resource"]
+        prm, why = None, ""
+        for u in dict.fromkeys(prm_urls):
+            prm, why = await get_json(u)
+            if prm is not None:
+                break
+        if prm is not None:
+            servers = prm.get("authorization_servers") or []
+            issuer = str(servers[0]).rstrip("/") if servers else origin
+            step("Find the login server", True, f"{urlsplit(issuer).netloc}")
+        else:
+            issuer = origin  # older servers: the MCP server is its own login server
+            step("Find the login server", True, "no resource metadata; assuming the server logs in itself")
+
+        # 3. the login server's metadata
+        ip = urlsplit(issuer)
+        ipath = ip.path.rstrip("/")
+        candidates = [
+            f"{ip.scheme}://{ip.netloc}/.well-known/oauth-authorization-server{ipath}",
+            f"{ip.scheme}://{ip.netloc}/.well-known/openid-configuration{ipath}",
+            f"{issuer}/.well-known/openid-configuration",
+        ]
+        meta, last = None, ""
+        for u in dict.fromkeys(candidates):
+            meta, last = await get_json(u)
+            if meta is not None:
+                break
+        if meta is None:
+            step("Read the login server's settings", False, f"{urlsplit(issuer).netloc}: {last}")
+            return done()
+        step("Read the login server's settings", True, f"from {ip.netloc}")
+
+        # 4. endpoints present and reachable from this machine
+        auth_ep, tok_ep, reg_ep = (meta.get(k) for k in ("authorization_endpoint", "token_endpoint", "registration_endpoint"))
+        if not (auth_ep and tok_ep):
+            step("Login and token endpoints", False, "the login server doesn't list them")
+            return done()
+        for label, ep in (("Token endpoint", tok_ep), ("Registration endpoint", reg_ep)):
+            if not ep:
+                if label.startswith("Registration"):
+                    step(
+                        "Automatic registration",
+                        False,
+                        "the login server doesn't allow apps to register themselves (no registration endpoint)",
+                    )
+                continue
+            try:
+                resp = await client.get(ep, follow_redirects=False)
+                step(f"Reach the {label.lower()}", resp.status_code < 500, f"{urlsplit(ep).netloc} answered HTTP {resp.status_code}")
+            except httpx.HTTPError as exc:
+                step(f"Reach the {label.lower()}", False, f"couldn't reach {_net_problem(exc)}")
+
+        # 5. PKCE
+        methods = meta.get("code_challenge_methods_supported")
+        if methods is not None and "S256" not in methods:
+            step("PKCE support", False, "the login server doesn't offer S256")
+    return done()

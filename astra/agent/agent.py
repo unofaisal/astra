@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -39,6 +40,7 @@ from .conversation import (
     current_user,
 )
 
+_TOO_LONG = re.compile(r"context.{0,20}(length|window)|prompt is too long|too many (input )?tokens|maximum context", re.I)
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TURNS = 40
@@ -259,15 +261,21 @@ class Agent:
                     "gen_ai.conversation.id": conv.session_id,
                 },
             ):
-                message_obj, tool_calls = await self._cancellable(
-                    self.provider.generate(
-                        messages,
-                        tools=tools,
-                        on_token=conv.emit_token,
-                        on_reasoning=conv.emit_reasoning,
-                    ),
-                    enforce_deadline=True,
-                )
+                def call(msgs):
+                    return self._cancellable(
+                        self.provider.generate(msgs, tools=tools, on_token=conv.emit_token, on_reasoning=conv.emit_reasoning),
+                        enforce_deadline=True,
+                    )
+
+                try:
+                    message_obj, tool_calls = await call(messages)
+                except (StoppedByUser, RunTimeout):
+                    raise
+                except Exception as exc:
+                    if self.context is None or not _TOO_LONG.search(str(exc)):
+                        raise
+                    logger.warning("session %s: request too long, trimming and retrying once", conv.session_id)
+                    message_obj, tool_calls = await call(self.context.shrink(messages))
         except (StoppedByUser, RunTimeout):
             raise
         except Exception as exc:

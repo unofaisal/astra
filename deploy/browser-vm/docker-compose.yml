@@ -1,0 +1,21 @@
+# docker compose up -d browser            → the agent's browser (MODE=agent), DevTools on 127.0.0.1:9222
+# docker compose run --rm --service-ports login   → sign in once at http://127.0.0.1:6080/vnc.html (no debugging port open)
+# Then run Astra with:  ASTRA_BROWSER_CDP_URL=http://127.0.0.1:9222
+services:
+  browser:
+    build: .
+    image: astra-browser
+    environment: { VNC_PASSWORD: "${VNC_PASSWORD:-}" }
+    shm_size: "2gb"            # Chrome crashes on pages with video/canvas with Docker's 64 MB default
+    ports: ["127.0.0.1:9222:9222", "127.0.0.1:6080:6080"]   # loopback only: this port controls the browser and everything signed in to it
+    volumes: ["astra-browser-profile:/profile"]
+    restart: unless-stopped
+  login:
+    image: astra-browser
+    environment: { MODE: login }
+    shm_size: "2gb"
+    ports: ["127.0.0.1:6080:6080"]
+    volumes: ["astra-browser-profile:/profile"]
+    profiles: ["login"]
+volumes:
+  astra-browser-profile:
