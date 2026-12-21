@@ -79,6 +79,8 @@ class Session:
     user: str = "anonymous"
     title: str | None = None
     agent_name: str | None = None
+    # The project (astra.projects) this chat is filed under, if any.
+    project_id: str | None = None
 
     messages: list[MessageRow] = field(default_factory=list)
     tool_calls: list[ToolCallRow] = field(default_factory=list)
@@ -163,3 +165,10 @@ class Store(Protocol):
         self, user: str | None = None, limit: int = 50, offset: int = 0
     ) -> list[Session]:
         ...
+
+    # Optional (a store may omit these; the REST layer falls back to
+    # filtering list_sessions in memory, which is fine for small stores):
+    #
+    #   list_sessions(..., project_id=...)      only the sessions in a project
+    #   search_sessions(user, query, limit)     sessions whose text contains `query`
+    #   project_stats(user)                     {project_id: (session_count, last_active)}

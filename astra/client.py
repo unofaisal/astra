@@ -103,6 +103,12 @@ class AstraSettings:
     extra_tools_dirs: list = field(default_factory=list)
     tools: list = field(default_factory=list)  # list[astra.tools.core.Tool]
     mcp_servers: list = field(default_factory=list)  # list[astra.tools.mcp_source.McpServerConfig]
+    # Remote MCP servers added at runtime (REST/UI), persisted here
+    # (astra.tools.mcp_store). None -> runtime management is off.
+    mcp_store: Any = None
+    # False forbids loopback/private addresses for runtime-added servers
+    # (link-local / cloud-metadata addresses are always refused).
+    mcp_allow_private_hosts: bool = True
     tool_runtime: ToolRuntime | None = None  # shared limits/sandbox; a default is built if omitted
     workspace: str | None = None  # default working directory for process tools
     tool_policy: Callable[..., Any] | None = None  # (tool, args, ctx) -> True | "deny reason"
@@ -128,6 +134,18 @@ class AstraSettings:
 
     # Shutdown.
     shutdown_timeout: float = 30.0
+
+    # Group chat (astra.group) — optional; only used if you call
+    # make_group()/load_group(). None -> an in-process GroupMemoryStore.
+    group_store: Any = None
+
+    # Projects (astra.projects): folders for chats with shared instructions.
+    # None -> an in-process ProjectMemoryStore.
+    project_store: Any = None
+
+    # Agent directory (astra.group.directory) — the named agents group chat
+    # and delegate_task draw from. None -> an in-process AgentMemoryStore.
+    agent_store: Any = None
 
 
 class Astra:
@@ -161,11 +179,16 @@ class Astra:
             settings.context_policy or ContextPolicy(max_chars=self.config.max_context_chars),
             summarizer=settings.context_summarizer,
         )
+        self._group_store: Any = None
+        self._agent_store: Any = None
+        self._project_store: Any = None
+
         self.mcp: Any = None
         if settings.mcp_servers:
             from .tools.mcp_source import McpSource
 
             self.mcp = McpSource(list(settings.mcp_servers))
+        self._mcp_manager: Any = None
 
         self._closing = False
         self._active = 0
@@ -212,11 +235,34 @@ class Astra:
         """Connect configured MCP servers and register their tools. Call
         from your app's long-lived event loop (e.g. a FastAPI lifespan).
         Safe to skip if you configured no MCP servers."""
-        if self.mcp is None:
+        if self.mcp is None and self.settings.mcp_store is None:
             return []
+        manager = self.mcp_manager if self.settings.mcp_store is not None else None  # built before any stored server joins the source
         names = await self.mcp.start(self.registry)
+        if manager is not None:
+            await manager.load()  # stored (UI-added) servers; a down server never blocks startup
         logger.info("MCP: registered %d tool(s); errors=%s", len(names), self.mcp.errors)
         return names
+
+    @property
+    def mcp_manager(self) -> Any:
+        """Add/test/edit/remove remote MCP servers at runtime
+        (astra.tools.mcp_manager). Needs AstraSettings.mcp_store."""
+        if self._mcp_manager is None:
+            if self.settings.mcp_store is None:
+                raise RuntimeError("configure AstraSettings.mcp_store to manage MCP servers at runtime")
+            from .tools.mcp_manager import McpManager
+            from .tools.mcp_source import McpSource
+
+            if self.mcp is None:
+                self.mcp = McpSource([])
+            self._mcp_manager = McpManager(
+                self.mcp,
+                self.settings.mcp_store,
+                allow_private_hosts=self.settings.mcp_allow_private_hosts,
+                static=[c.name for c in self.settings.mcp_servers],
+            )
+        return self._mcp_manager
 
     async def __aenter__(self) -> "Astra":
         await self.start()
@@ -292,6 +338,142 @@ class Astra:
             max_parallel_tool_calls=s.max_parallel_tool_calls,
         )
 
+    @property
+    def group_store(self) -> Any:
+        """Lazily-created default GroupStore (astra.group), shared across
+        every make_group()/load_group() call on this app unless you passed
+        AstraSettings.group_store yourself."""
+        if self._group_store is None:
+            from .group.store import GroupMemoryStore
+
+            self._group_store = self.settings.group_store or GroupMemoryStore()
+        return self._group_store
+
+    @property
+    def project_store(self) -> Any:
+        """Lazily-created default ProjectStore (astra.projects), unless you
+        passed AstraSettings.project_store yourself."""
+        if self._project_store is None:
+            from .projects import ProjectMemoryStore
+
+            self._project_store = self.settings.project_store or ProjectMemoryStore()
+        return self._project_store
+
+    @property
+    def agent_store(self) -> Any:
+        """Lazily-created default AgentStore (astra.group.directory), unless
+        you passed AstraSettings.agent_store yourself."""
+        if self._agent_store is None:
+            from .group.directory import AgentMemoryStore
+
+            self._agent_store = self.settings.agent_store or AgentMemoryStore()
+        return self._agent_store
+
+    def build_participants(self, names: list[str], *, user: str = "anonymous", tenant: str | None = None) -> dict[str, Any]:
+        """Resolve agent-directory names into ready-to-run GroupParticipants
+        (ordered as given; keys are the directory's canonical spelling).
+        Raises AgentDirectoryError listing EVERY problem (missing, disabled,
+        not delegatable) rather than just the first, so a caller can show
+        one complete message."""
+        from .group.directory import AgentDirectoryError, participant_from_spec
+
+        config = self._config_for(user, tenant)
+        out: dict[str, Any] = {}
+        problems: list[str] = []
+        for name in names:
+            spec = self.agent_store.get(user, name)
+            if spec is None:
+                problems.append(f"agent '{name}' does not exist")
+            elif not spec.is_agent or not spec.is_enabled:
+                problems.append(f"agent '{spec.name}' is disabled")
+            else:
+                out[spec.name] = participant_from_spec(spec, config=config, pool=self.pool, registry=self.registry)
+        if problems:
+            raise AgentDirectoryError("; ".join(problems))
+        return out
+
+    def make_group(
+        self,
+        participants: dict[str, Any],
+        *,
+        user: str = "anonymous",
+        tenant: str | None = None,
+        group_id: str | None = None,
+        **group_chat_options: Any,
+    ) -> Any:
+        """Start a new astra.group.GroupChat sharing this app's ToolRuntime,
+        ProviderPool, quota and tool policy — the same shared, capacity-
+        limited execution environment every .chat() call uses, so group
+        turns count against the same concurrency caps and circuit
+        breakers instead of a separate unbounded pool of LLM/tool calls.
+
+        ``participants`` maps a name to an astra.group.GroupParticipant
+        (or anything with the same shape) that you build yourself — group
+        chat participants can use different providers/models/tool
+        registries per agent, so Astra does not try to guess them from
+        its own single AgentConfig/registry.
+        """
+        from .group.chat import GroupChat
+        from .group.models import GroupSession, gen_group_id
+        from .group.selection import MentionSelector
+
+        group = GroupSession(
+            group_id=group_id or gen_group_id(),
+            user=user,
+            tenant=tenant,
+            participants=list(participants.keys()),
+        )
+        options = dict(
+            store=self.group_store,
+            runtime=self.runtime,
+            quota=self.settings.quota,
+            enforce_owner=self.settings.enforce_ownership,
+            selector=MentionSelector(list(participants.keys())),
+        )
+        options.update(group_chat_options)
+        return GroupChat(group, participants, **options)
+
+    def load_group(
+        self,
+        group_id: str,
+        participants: dict[str, Any],
+        *,
+        user: str | None = None,
+        **group_chat_options: Any,
+    ) -> Any:
+        """Resume an existing group chat by id (see make_group)."""
+        from .group.chat import GroupChat
+
+        options = dict(
+            runtime=self.runtime,
+            quota=self.settings.quota,
+            enforce_owner=self.settings.enforce_ownership,
+        )
+        options.update(group_chat_options)
+        return GroupChat.load(group_id, participants, store=self.group_store, user=user, **options)
+
+    def usage_summary(self, user: str | None = None, days: int = 30, tz_offset_minutes: int = 0) -> dict[str, Any]:
+        """Tokens and estimated cost per day / model / chat for the last
+        ``days`` days, from the stored transcripts (see astra.usage). Reads
+        only chats active inside the window, newest first, and stops as soon
+        as it passes it, so cost scales with recent activity, not history."""
+        from .usage import MAX_DAYS, summarize_usage
+
+        days = max(1, min(int(days), MAX_DAYS))
+        since = time.time() - (days + 1) * 86400  # one spare day covers any timezone
+        sessions, offset = [], 0
+        while True:
+            page = self.store.list_sessions(user=user, limit=200, offset=offset)
+            sessions.extend(s for s in page if s.last_active >= since)
+            if len(page) < 200 or page[-1].last_active < since:
+                break
+            offset += 200
+        groups = []
+        lister = getattr(self.group_store, "list_groups", None)
+        if lister is not None:
+            groups = [g for g in lister(user=user, limit=1000) if g.last_active >= since]
+        return summarize_usage(sessions, groups, days=days, tz_offset_minutes=tz_offset_minutes)
+
     def stats(self) -> dict[str, Any]:
         """Operational snapshot (wire it to /metrics or your dashboard)."""
         return {
@@ -332,8 +514,45 @@ class Astra:
             check_owner(sess.user, user, session_id)
         return sess
 
-    def list_sessions(self, user: str | None = None, limit: int = 50, offset: int = 0) -> list[Session]:
-        return self.store.list_sessions(user=user, limit=limit, offset=offset)
+    def list_sessions(
+        self, user: str | None = None, limit: int = 50, offset: int = 0, project_id: str | None = None
+    ) -> list[Session]:
+        if project_id is None:
+            return self.store.list_sessions(user=user, limit=limit, offset=offset)
+        try:
+            return self.store.list_sessions(user=user, limit=limit, offset=offset, project_id=project_id)
+        except TypeError:  # a custom Store written before projects existed
+            rows = self.store.list_sessions(user=user, limit=100_000)
+            return [s for s in rows if s.project_id == project_id][offset : offset + limit]
+
+    def search_sessions(self, query: str, user: str | None = None, limit: int = 20) -> list[Session]:
+        """Sessions whose title or readable message text contains ``query``."""
+        finder = getattr(self.store, "search_sessions", None)
+        if finder is not None:
+            return finder(user, query, limit)
+        from .session_index import session_matches  # a custom Store without search: scan
+
+        rows = self.store.list_sessions(user=user, limit=5_000)
+        return [s for s in rows if session_matches(s, query)][:limit]
+
+    def project_stats(self, user: str | None = None) -> dict[str, tuple[int, float]]:
+        """{project_id: (number of chats, most recent activity)}."""
+        stats = getattr(self.store, "project_stats", None)
+        if stats is not None:
+            return stats(user)
+        out: dict[str, tuple[int, float]] = {}
+        for s in self.store.list_sessions(user=user, limit=100_000):
+            if s.project_id:
+                n, last = out.get(s.project_id, (0, 0.0))
+                out[s.project_id] = (n + 1, max(last, s.last_active))
+        return out
+
+    def system_prompt_for(self, project: Any = None) -> str | None:
+        """The system prompt a chat gets: the app's own prompt, plus the
+        instructions of ``project`` (an astra.projects.Project) when given."""
+        from .projects import compose_instructions
+
+        return compose_instructions(self._resolve_system_prompt(None), project)
 
     # ── Core API ───────────────────────────────────────────────────
 

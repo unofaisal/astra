@@ -41,12 +41,12 @@ def _build_timeout(total: float, connect: float) -> Any:
     transport object openai itself would build one from; fall back to a
     plain float (every openai SDK generation accepts a bare number as a
     total-request timeout)."""
-    for modname in ("httpx", "httpx2"):
-        try:
-            mod = __import__(modname)
-            return mod.Timeout(total, connect=connect)
-        except ImportError:
-            continue
+    try:  # the SDK's own default is the right type, whichever HTTP package this SDK generation uses
+        import openai
+
+        return type(openai.DEFAULT_TIMEOUT)(total, connect=connect)
+    except Exception:
+        pass
     return total
 
 

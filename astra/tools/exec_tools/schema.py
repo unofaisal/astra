@@ -2,9 +2,9 @@ EXEC_COMMAND = {
     "name": "exec_command",
     "description": (
         "Run a command-line program and return its exit code, stdout and stderr. "
-        "The command is executed directly (NO shell): pipes, redirects, globbing, '&&' and "
-        "environment expansion do not work — pass a single program with its arguments. "
-        "Only an allow-listed set of programs can run, inside the configured workspace."
+        "When the host allows any command it runs in a shell, so pipes, redirects and '&&' work; "
+        "otherwise pass a single program with its arguments. "
+        "Commands start in the configured workspace."
     ),
     "parameters": {
         "type": "object",

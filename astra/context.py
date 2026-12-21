@@ -90,6 +90,7 @@ class ContextManager:
 
         p = self.policy
         out = [dict(m) for m in messages]
+        overhead = max(0, (last_prompt_tokens or 0) - self.estimate_tokens(messages))
         tool_idx = [i for i, m in enumerate(out) if m.get("role") == "tool"]
 
         # Stage 1: cap giant tool results.
@@ -99,15 +100,30 @@ class ContextManager:
                 out[i]["content"] = truncate_text(c, p.max_tool_result_chars)
 
         # Stage 2: clear the oldest tool results until we fit.
-        limit = self.budget_tokens() * p.trigger_ratio
+        # Clear to well under the trigger, so the prefix (and the provider's prompt cache)
+        # does not change again on every following turn.
+        limit = self.budget_tokens() * p.trigger_ratio * 0.75
         clearable = tool_idx[: max(0, len(tool_idx) - p.keep_last_tool_results)]
         for i in clearable:
-            if self.estimate_tokens(out) <= limit:
+            if self.estimate_tokens(out) + overhead <= limit:
                 break
             out[i]["content"] = p.clear_placeholder
         return out
 
     # ── summarization ────────────────────────────────────────────
+    def shrink(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Hard trim, used once after the provider rejects a request as too long."""
+        from .tools.executor import truncate_text
+
+        out = [dict(m) for m in messages]
+        tool_idx = [i for i, m in enumerate(out) if m.get("role") == "tool"]
+        for i in tool_idx[:-2]:
+            out[i]["content"] = self.policy.clear_placeholder
+        for i in tool_idx[-2:]:
+            if isinstance(out[i].get("content"), str) and len(out[i]["content"]) > 4000:
+                out[i]["content"] = truncate_text(out[i]["content"], 4000)
+        return out
+
     async def maybe_compact(self, conv: Any, provider: Any) -> bool:
         """Fold old turns into ``session.context_summary``.  Returns True if
         the session changed.  No-op unless ``policy.summarize``."""

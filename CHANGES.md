@@ -1,3 +1,40 @@
+# Computer-use tool and file support
+
+`computer` tool (numbered screenshots, verified clicks, change detection, human-like input), `astra/attachments.py` (file store,
+attachments builder, screenshot pruning), `POST/GET /files`, Conversation unwraps `{text, attachments}` tool results.
+
+---
+
+# Realtime browser view, virtual display, desktop container
+
+WebSocket live view + input (`/sessions/{id}/browser/stream`), Xvfb for headed Chrome, `deploy/browser-vm/` (entrypoint tested natively;
+Dockerfile/compose untested). Tests: `test_browser_stream.py`, `test_browser_vm_entrypoint.py`, WebSocket cases in `test_api_browser.py`.
+
+---
+
+# Browser: stealth, sessions, hand-off; UI: site icons, silent answers
+
+Stealth launch + optional Patchright engine, per-user signed-in state, `ASTRA_BROWSER_CDP_URL` attach, human-check detection and
+`browser_handoff`, `DELETE /browser/profile`; `icons`/`site:` icons and `silent` actions in the card spec.
+
+---
+
+# Rich UI: cards, panels, forms, secrets
+
+New `astra/tools/ui_tools/` (`ui_show`, `panel_save/list/delete`, `secret_names`), `astra/ui_store.py`
+(per-user panel files, in-memory secrets), routes `/panels`, `/secrets`, and `browser_type(secret=...)`.
+Tests: `test_ui_tools.py`, plus additions to `test_browser_tools.py` / `test_api_browser.py`.
+
+---
+
+# Browser tool (live view)
+
+New `astra/tools/browser_tools/` (Playwright, optional extra `browser`), API events/routes
+(`tool_output` SSE event, `/browser/*`, `/sessions/{id}/browser/*`), tests
+`test_browser_tools.py` and `test_api_browser.py`. See README → "Browser tool".
+
+---
+
 # Changes in this pass
 
 This document summarizes what was added/changed on top of the original
@@ -122,3 +159,183 @@ child processes, closes HTTP clients). `examples/api/main.py` was updated
 to use all of it (session ownership per-request, 409 on a busy session,
 `/metrics`, Redis signal store via `ASTRA_REDIS_URL`, lifespan-managed
 startup/shutdown).
+
+## 4. Group chat (astra.group) — multiple named agents in one shared thread
+
+Researched AutoGen `GroupChat`, Semantic Kernel `AgentGroupChat`, OpenAI
+Agents SDK handoffs, and Grok Bot's group-chat UX before building this.
+Key finding that shaped the design: chat-completion APIs require exactly
+one continuous "assistant" identity per request — there's no third-party
+role — so every framework that does this re-projects the shared history
+per speaker right before it talks (that speaker's own past turns become
+`assistant`, everyone else's become `user`). That re-projection is a
+different function from `Conversation.get_messages()`'s single-perspective
+replay, and bending the existing one to do both was judged not worth the
+risk to a file (`conversation.py`) that clarification/recovery/regenerate/
+summarization all depend on staying simple. So this is a **new, separate
+module** (`astra/group/`) with its own small data model
+(`GroupSession`/`GroupMessage`, not `Session`/`MessageRow`), not a patch to
+`Conversation`. Nothing about the existing single-agent path changed.
+
+**What's reused, unchanged:** `ToolExecutor`/`ToolRuntime` (same
+concurrency caps, sandboxing, circuit breakers, telemetry every tool call
+already gets), `ProviderPool`/`OpenAIProvider.generate`, `SessionGuard`
+(one group turn at a time — the same exclusivity primitive that fixed the
+single-agent lost-update bug), `ContextManager` (bounds each per-speaker
+projection — a real AutoGen GitHub issue reports the equivalent prompt
+"will continuously grow in token count as the conversation continues"
+because nothing trimmed it), and `Quota`.
+
+**Design decisions made deliberately more conservative than the research
+baseline**, based on a documented AutoGen incident (agents replying to
+each other unsupervised for 9+ days, 60,000+ tokens) and a survey of
+production multi-agent failure modes (broadcast storms, escalation
+spirals, ping-pong):
+- **Default speaker selection is deterministic `@mention` routing**, not
+  an LLM-selected "auto" mode — AutoGen's own docs recommend this over
+  their own default "when simple rules are sufficient and more reliable."
+  An LLM `ModeratorSelector` is available, opt-in.
+- **Default mode is single-pass**: the selector runs once per user
+  message; a participant's reply does not itself trigger another
+  selection round. Multi-round autonomous discussion
+  (`allow_agent_triggered_rounds=True`) is opt-in and still bounded.
+- **`MaxRoundsTermination` is always applied**, composed with whatever
+  termination condition you pass — cannot be disabled, only raised.
+- **A same-speaker-cannot-immediately-retrigger-itself guard is always
+  on** for agent-triggered continuation (never blocks a participant from
+  answering two separate user messages).
+- Found and fixed during testing: an early version of the round loop
+  could spin forever if every candidate for a round was blocked by the
+  no-repeat guard (nothing advanced, nothing detected it) — now any round
+  where nobody actually spoke stops the turn instead of re-selecting
+  indefinitely. Covered by `test_broadcast_storm_shape_is_capped_not_exponential`
+  and `test_no_immediate_repeat_guard_blocks_self_retrigger`.
+- Tool activity is replayed as a flattened text summary, not structured
+  `tool_calls`/`tool`-role blocks, for every speaker's turn including
+  their own — matches AutoGen's `GroupChat.append()`, which does the same
+  for the same reason (a provider's tool-call/tool-result role pairing
+  requirement doesn't survive another speaker's turn being interleaved in
+  between across rounds).
+
+**Files:** `astra/group/models.py` (`GroupSession`/`GroupMessage`/
+`GroupToolCall`), `store.py` (`GroupMemoryStore`, `GroupSQLiteStore` — WAL
++ optimistic concurrency, same discipline as `SQLiteStore`),
+`projection.py` (the per-speaker re-projection), `selection.py`
+(`MentionSelector` default, `RoundRobinSelector`, `StaticSelector`,
+`FunctionSelector`, `ModeratorSelector`), `termination.py`
+(`MaxRoundsTermination`, `KeywordTermination`, `FunctionTermination`,
+composable), `chat.py` (`GroupChat`, `GroupParticipant` — the
+orchestrator). `Astra.make_group()`/`load_group()` on the existing client
+are additive-only convenience methods that share the app's `ToolRuntime`/
+`ProviderPool`/`quota` — `.chat()`/`.resume()`/`.recover()`/`.regenerate()`
+are untouched.
+
+29 new tests in `tests/test_group_chat.py` (183 total, all passing).
+
+
+## Agent directory + group chat over REST
+
+**New:** `astra/group/directory.py` (`AgentSpec`, `AgentStore`,
+`AgentMemoryStore`, `AgentSQLiteStore`, `participant_from_spec`);
+`Astra.agent_store` / `Astra.build_participants()`;
+`AstraSettings.agent_store`; `/agents`, `/tools`, `/groups` endpoints in
+`examples/api/main.py`; `tests/test_agent_directory.py`,
+`tests/test_api_groups.py`.
+
+- One store for named agents feeds both group chat and `delegate_task`
+  (`AgentSpec` satisfies both specs). It follows the existing store
+  pattern: Protocol + in-memory default + SQLite (WAL, optimistic
+  `version`, `user` column for later multi-user).
+- The REST layer shares `astra_app.guard` for group sends (a per-request
+  `GroupChat` would otherwise get its own private lock and two requests
+  could run the same group concurrently), raises the group round cap from
+  the library's 20 to `ASTRA_GROUP_MAX_ROUNDS` (default 500) because a
+  standing chat would otherwise end itself after 20 replies, and persists
+  groups (the example previously kept them in memory only).
+- `request_clarification` is denied to group participants by default: a
+  group turn has no single session to pause.
+- A spec can choose a different *model* but not a different *provider*:
+  providers come from the app's `AgentConfig`, same as everywhere else.
+
+
+## Live model discovery, group rename safety
+
+- `astra/providers/catalog.py` (`ModelCatalog`): fetches a provider's real
+  model list, caches it, and degrades to a stale or curated list instead of
+  failing; `POST /providers/models`; `GET /providers` now returns every
+  registry provider (curated models where we have them, `[]` otherwise).
+  `tests/test_model_catalog.py` plus endpoint tests.
+- `PATCH`/`DELETE /groups/{id}` now take the same lock a send holds and
+  return 409 while a reply is running. Before, a rename or member change
+  mid-reply made that reply's save fail on the version check and lose it.
+  Titles are trimmed and capped at 80 characters.
+
+
+## MCP servers managed at runtime
+
+**New:** `astra/tools/mcp_store.py` (`McpServerRecord`, `McpMemoryStore`,
+`McpSQLiteStore`), `astra/tools/mcp_manager.py` (`McpManager`),
+`AstraSettings.mcp_store` / `mcp_allow_private_hosts`, `Astra.mcp_manager`,
+`/mcp/*` endpoints; `tests/test_mcp_manager.py`, `tests/test_api_mcp.py`
+(against a real HTTP MCP server, `tests/fixtures/mcp_http.py`).
+
+- `McpSource` gained `add_server`, `remove_server`, `reconnect`, `set_deny`,
+  `trust`, `server_state`, plus `probe_server` and `explain_connect_error`.
+  Existing behaviour and the stdio tests are unchanged.
+- Order guarantees: a server is saved only after it connected and deleted
+  only after it disconnected; a failed edit restores the previous working
+  connection.
+- The MCP SDK collapses HTTP errors into a generic error that has lost the
+  status code, so after a failed connect one diagnostic request tells "wrong
+  token" from "wrong path" from "not MCP" (the happy path pays nothing).
+- `Astra.start()` now also starts when only `mcp_store` is set (no static
+  servers), and connects the stored servers.
+
+
+## OAuth sign-in for remote MCP servers
+
+**New:** `astra/tools/mcp_oauth.py` (`SignInCoordinator`, `SignInFlow`,
+`RecordTokenStorage`); `McpServerConfig.auth`; `McpServerRecord.oauth` /
+`oauth_data`; `McpManager.add(..., oauth=True)`, `authorize`,
+`complete_sign_in`; `GET /mcp/oauth/callback`,
+`POST /mcp/servers/{name}/authorize`; `tests/test_mcp_oauth.py` and OAuth
+cases in `tests/test_api_mcp.py`, run against a real OAuth-protected MCP server
+(`tests/fixtures/mcp_http.py`: dynamic registration, PKCE, refresh tokens).
+
+- Why: servers like Frappe answer HTTP 401 to a pasted token because they
+  expect the browser sign-in flow; static headers can never work for them.
+- Interactive login happens only when a person asked for it. Reconnects at
+  startup use a non-interactive provider that raises immediately if a login
+  would be needed, so a stale login shows "sign in again" instead of hanging
+  the app. A finished sign-in can never open a new login later.
+- A server that wants OAuth but was added with "no auth" now says so ("choose
+  Sign in") instead of a bare 401.
+- Editing a signed-in server's address is refused (it would need a new
+  login): remove and add it again.
+
+
+## Sign-in diagnosis
+
+- `inspect_oauth()` walks a server's OAuth setup the way the MCP SDK does
+  (does the server ask for a login, can THIS machine fetch the login server's
+  settings and reach its token/registration endpoints, is PKCE offered) and
+  reports each step. "Test connection" shows it as a checklist, and a failed
+  Add now says which step broke and on which host instead of "couldn't reach".
+- Network errors name the host and cause (host and port only, never paths or
+  query strings).
+- Tests: `tests/test_mcp_diagnosis.py`, using a stand-in login host whose
+  setup can be broken one step at a time (`FakeOAuthHost`).
+
+
+## Projects, search and usage for the Hark interface
+
+- **Projects** (`astra/projects.py`, `/projects`, `PATCH`/`POST /sessions`,
+  `/search`): folders for chats with shared instructions injected into the
+  system prompt; chats can be created in, moved between, and listed by
+  project; rename/move/delete take the chat's lock (409 while replying).
+  `tests/test_projects.py`, `tests/test_api_projects.py`.
+- **Usage over time** (`astra/usage.py`, `Astra.usage_summary`, `GET /usage`):
+  tokens and estimated cost per local day / model / chat, group chats included
+  and reported separately. `tests/test_usage.py` covers windowing, zero-filled
+  days, timezone day boundaries and clamping.
+- `GET /health` now reports the backend `version`.

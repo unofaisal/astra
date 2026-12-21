@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import os
 import logging
 import time
 from typing import Any, Callable, Optional
@@ -336,7 +337,10 @@ class Conversation:
                 pending_reasoning = []
                 messages.append({"role": row.role, "content": row.content or ""})
 
-        return messages
+        # Screens a tool showed the model are only useful while current: keep the newest few, drop the rest.
+        from ..attachments import prune_tool_images
+
+        return prune_tool_images(messages, int(os.environ.get("ASTRA_MAX_TOOL_IMAGES", "3")))
 
     # ── Mutators ─────────────────────────────────────────
 
@@ -523,6 +527,16 @@ class Conversation:
         )
 
     async def add_tool_result(self, tool_call_id: str, name: str, content: Any, elapsed_ms: int | None = None, was_loop_strike: bool = False) -> None:
+        # A tool that shows the model a file returns {"text": ..., "attachments": [...], "inject_message": ...}.
+        # The model and the UI get the readable "text"; the files go to the model as the next user message (below).
+        attach_payload = None
+        if isinstance(content, str) and content.startswith("{") and '"attachments"' in content:
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, dict) and parsed.get("attachments") and isinstance(parsed.get("text"), str):
+                    attach_payload, content = parsed, parsed["text"]
+            except ValueError:
+                pass
         is_error = _is_error_result(content)
         now = time.time()
 
@@ -556,16 +570,18 @@ class Conversation:
         # synthetic user turn so those files are visible to the model on
         # the next turn (requires an attachments_builder to actually do
         # anything with them in get_messages()).
-        if not is_error and isinstance(content, str):
-            try:
-                parsed = json.loads(content)
-                if isinstance(parsed, dict) and parsed.get("attachments"):
-                    attachments = parsed.get("attachments", [])
-                    if isinstance(attachments, list) and attachments:
-                        inject_text = parsed.get("inject_message", f"The tool '{name}' returned the following file(s) for your review:")
-                        await self.add_user_message(text=inject_text, attachments=attachments)
-            except Exception:
-                pass
+        if not is_error:
+            parsed = attach_payload
+            if parsed is None and isinstance(content, str):
+                try:
+                    parsed = json.loads(content)
+                except ValueError:
+                    parsed = None
+            if isinstance(parsed, dict) and parsed.get("attachments"):
+                attachments = parsed.get("attachments", [])
+                if isinstance(attachments, list) and attachments:
+                    inject_text = parsed.get("inject_message", f"The tool '{name}' returned the following file(s) for your review:")
+                    await self.add_user_message(text=inject_text, attachments=attachments)
 
         self._checkpoint()
 
